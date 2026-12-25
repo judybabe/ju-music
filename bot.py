@@ -4,6 +4,7 @@ import os
 from dotenv import load_dotenv
 import yt_dlp
 import asyncio
+import time
 from collections import deque
 import re
 from urllib.parse import quote
@@ -23,6 +24,9 @@ bot = commands.Bot(command_prefix='!', intents=intents)
 
 # 音樂佇列 - 每個伺服器都有自己的佇列
 music_queues = {}
+
+# 正在載入下一首歌的伺服器 - 載入要好幾秒，避免這段時間又有人點歌而重複播放
+loading_guilds = set()
 
 # 歌詞同步任務 - 每個伺服器同時只會有一個
 lyrics_tasks = {}
@@ -47,7 +51,9 @@ ytdl_format_options = {
     'quiet': True,
     'no_warnings': True,
     'default_search': 'auto',
-    'source_address': '0.0.0.0'
+    'source_address': '0.0.0.0',
+    # 沒有 JavaScript 執行環境的話，YouTube 給的音訊網址常會回 403
+    'js_runtimes': {'node': {}}
 }
 
 ffmpeg_options = {
@@ -245,10 +251,13 @@ async def leave(ctx):
 async def play_next(ctx):
     guild_id = ctx.guild.id
     
+    if guild_id in loading_guilds:
+        return
     if guild_id not in music_queues or not music_queues[guild_id]:
         return
     
     track = music_queues[guild_id].popleft()
+    loading_guilds.add(guild_id)
 
     try:
         # Spotify 播放清單的歌加入時沒有先查，輪到它才找要播哪個影片
@@ -270,12 +279,18 @@ async def play_next(ctx):
         audio_url = data['url']
         title = track['title']
 
+        # YouTube 的音訊網址要等幾秒才生效，太早抓會回 403
+        wait = (data.get('available_at') or 0) - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
         # 播放音訊 (after 是在播放執行緒裡呼叫的，要交回機器人的事件迴圈執行)
         source = TimedAudio(audio_url, **ffmpeg_options)
         ctx.voice_client.play(
             source,
             after=lambda e: asyncio.run_coroutine_threadsafe(after_playing(ctx, e), bot.loop)
         )
+        loading_guilds.discard(guild_id)
 
         controls = PlayerControls(ctx.voice_client)
         controls.message = await ctx.send(f"🎵 正在播放: **{title}**", view=controls)
@@ -286,6 +301,7 @@ async def play_next(ctx):
         )
 
     except Exception as e:
+        loading_guilds.discard(guild_id)
         await ctx.send(f"❌ 播放時發生錯誤: {str(e)}")
         # 如果這首歌出錯，繼續播放下一首
         await play_next(ctx)
@@ -482,7 +498,7 @@ async def play(ctx, *, search):
         music_queues[guild_id].append(track)
 
         # 前面還有歌在播，才需要告訴使用者排在第幾首
-        if ctx.voice_client.is_playing() or ctx.voice_client.is_paused():
+        if ctx.voice_client.is_playing() or ctx.voice_client.is_paused() or guild_id in loading_guilds:
             await ctx.send(embed=queued_embed(track, len(music_queues[guild_id])))
 
     # 如果目前沒有播放音樂 (暫停中也算有歌)，開始播放
